@@ -1,338 +1,288 @@
-# Gemini LiveAPI Conversational Voice Engine
+# Gemini Live API Voice Engine
 
-> 
-> Real-time bidirectional voice API enabling AI game characters
-> to hold natural conversations with players through voice.
-> 
+Real-time voice API that lets a game character talk to a player. A game engine streams microphone audio over a **WebSocket**. The service cleans the audio, sends it to **Gemini Live (Vertex AI)**, and sends the character's spoken reply back.
 
-[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-green.svg)](https://fastapi.tiangolo.com/)
-[![WebSocket](https://img.shields.io/badge/WebSocket-RFC6455-orange.svg)](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API)
-[![Vertex AI](https://img.shields.io/badge/Vertex_AI-Gemini_Live-red.svg)](https://cloud.google.com/vertex-ai)
-[![Docker](https://img.shields.io/badge/Docker-ready-blue.svg)](https://docker.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+<p align="left">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-WebSocket-009688?logo=fastapi&logoColor=white">
+  <img alt="Vertex AI" src="https://img.shields.io/badge/Vertex_AI-Gemini_Live-4285F4?logo=googlecloud&logoColor=white">
+  <img alt="Docker" src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-38_(37_pass)-yellow">
+</p>
 
----
+Part of the AI layer built for **Movable Games**, an educational game platform. Sister repo: [MOVABLES_GAMES](https://github.com/Cemaster016/MOVABLES_GAMES) (speech to text, text to speech, video).
 
-## Overview
-
-This is a production-ready real-time voice API that wraps
-Google's Gemini Live 2.5 Flash model (via Vertex AI),
-exposing it through a clean WebSocket interface for game engines
-and interactive applications.
-
-A game engine connects to the WebSocket endpoint.
-A player speaks into their microphone.
-The game engine streams the audio to this API.
-The API normalises the audio, sends it to Gemini Live,
-receives the AI character's voice response, and streams
-it back to the game engine — in real time.
-
-The game character remembers the full conversation within
-a session, enabling natural multi-turn dialogue with
-pedagogical continuity across a game session.
-
-**Built for an AI-powered educational game platform.**
+## Table of contents
+- [Architecture](#architecture)
+- [Session flow](#session-flow)
+- [Audio pipeline](#audio-pipeline)
+- [Session lifecycle](#session-lifecycle)
+- [Deployment](#deployment)
+- [API reference](#api-reference)
+- [Design decisions](#design-decisions)
+- [Quick start](#quick-start)
+- [Tests](#tests)
+- [Security](#security)
+- [Known limitations and roadmap](#known-limitations-and-roadmap)
 
 ---
 
-## How It Works
+## Architecture
 
-```
-Player speaks
-     │
-     ▼
-Game Engine captures audio
-     │  WebSocket (raw audio bytes)
-     ▼
-Gemini Voice Engine (this API)
-     │
-     ├── AudioProcessor
-     │     normalise to 16-bit PCM · 16000Hz · mono
-     │     silence detection (skip silent chunks)
-     │     chunk for streaming
-     │
-     ├── SessionManager
-     │     retrieve conversation context
-     │     N-turn memory window
-     │
-     ├── GeminiLiveClient
-     │     stream audio to Gemini Live 2.5 Flash
-     │     receive voice response
-     │
-     └── WebSocket response
-           stream audio bytes back to game engine
-                │
-                ▼
-          Game Engine plays response audio
-          Player hears AI character speak
+```mermaid
+flowchart LR
+    subgraph Client["Game client (Unity / Unreal / Browser)"]
+        MIC[(Microphone)]
+        GE[Game engine]
+        SPK[(Speaker)]
+    end
+
+    subgraph Svc["Voice Engine (FastAPI, Python 3.11)"]
+        direction TB
+        WS["main.py<br/>WS /ws/{session_id}<br/>REST /health /sessions"]
+        H["websocket_handler.py<br/>ConnectionManager<br/>VoiceSessionHandler"]
+        AP["audio_processor.py<br/>validate - silence gate<br/>resample - mono - chunk"]
+        SM["session_manager.py<br/>in-memory sessions<br/>TTL + turn cap"]
+        GC["gemini_client.py<br/>GeminiLiveClient<br/>one per session"]
+        CFG["config.py<br/>pydantic-settings<br/>env vars"]
+    end
+
+    subgraph GCP["Google Cloud"]
+        VTX["Vertex AI<br/>Gemini Live 2.5 Flash"]
+    end
+
+    MIC --> GE
+    GE <-- "WebSocket<br/>JSON control + binary audio" --> WS
+    WS --> H
+    H --> AP
+    H <--> SM
+    H --> GC
+    GC <-- "streaming session<br/>(service account / ADC)" --> VTX
+    GE --> SPK
+    CFG -.-> H
+    CFG -.-> AP
+    CFG -.-> GC
 ```
 
----
-
-## Key Design Decisions
-
-### Why WebSocket?
-
-REST (HTTP request-response) introduces round-trip latency
-that breaks the natural feel of conversation. WebSocket keeps
-a persistent bidirectional connection open — audio flows in,
-audio flows back, continuously, with minimal overhead.
-
-For a voice AI game character, perceived latency above 800ms
-breaks immersion. WebSocket with streaming audio achieves
-200-400ms in practice.
-
-### Why Audio Normalisation?
-
-Game engines capture audio in various formats:
-44100Hz stereo 32-bit float from Unity, 48000Hz from Unreal,
-variable bit depths from browsers.
-
-Gemini LiveAPI requires exactly:
-16-bit PCM · 16000Hz · mono
-
-The AudioProcessor converts any input format to Gemini's
-requirements using librosa for resampling and soundfile
-for encoding — transparently, before the audio reaches Gemini.
-
-This means the game engine developer never needs to think
-about audio format. They send whatever their engine captures.
-
-### Why Session-Scoped Memory?
-
-Without memory, every player utterance would be processed
-without context — the character would not remember what
-was said 10 seconds ago.
-
-SessionManager maintains a per-session conversation history
-with a configurable N-turn window. When building the
-Gemini context, the last N turns are included — giving
-the character full awareness of the current conversation
-while keeping the context window manageable.
-
-Sessions are scoped by session_id — two players in
-different game sessions are completely isolated.
-
-### Why Not Just Call Gemini Directly from the Game Engine?
-
-Three reasons:
-
-1. **Credential security** — GCP service account credentials
-   must not be embedded in a game client (easily extracted).
-   This API holds credentials server-side.
-
-2. **Audio processing** — librosa and soundfile are Python
-   libraries. Game engines do not run Python.
-
-3. **Session memory** — persistent server-side memory
-   across the full game session requires a stateful backend.
+| Module | Job |
+|---|---|
+| `app/main.py` | FastAPI app, WebSocket route, REST routes, CORS, startup log, 5 minute cleanup task |
+| `app/websocket_handler.py` | `ConnectionManager` (open sockets) and `VoiceSessionHandler` (handshake, loop, cleanup) |
+| `app/audio_processor.py` | Validate chunk size, detect silence, convert to 16 kHz mono PCM16, chunk |
+| `app/gemini_client.py` | One Gemini Live session per player: connect, send audio or text, receive audio, close |
+| `app/session_manager.py` | Per session record: character, game context, turn log, timeout |
+| `app/config.py` | All settings from environment variables |
 
 ---
 
-## API Reference
+## Session flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant G as Game engine
+    participant W as WebSocket handler
+    participant A as AudioProcessor
+    participant S as SessionManager
+    participant C as GeminiLiveClient
+    participant V as Vertex AI (Gemini Live)
+
+    G->>W: connect /ws/{session_id}
+    G->>W: {"type":"init","character":"...","game_context":{...}}
+    W->>S: create_session()
+    W->>C: build system prompt (persona + game context)
+    C->>V: live.connect(model, voice, AUDIO only)
+    W-->>G: {"type":"ready","session_id":"..."}
+
+    loop each audio chunk
+        G->>W: binary audio
+        W->>A: validate_audio_chunk()
+        W->>A: detect_silence() (skip if quiet)
+        W->>A: normalise_for_gemini()
+        W->>C: send_audio() in 32 KB chunks
+        C->>V: realtime audio input
+        V-->>C: audio response (until turn_complete)
+        C-->>W: response bytes
+        W->>S: add_turn(user) / add_turn(assistant)
+        W-->>G: binary audio (character voice)
+    end
+
+    G->>W: {"type":"end_session"}
+    W-->>G: {"type":"session_ended"}
+    W->>C: close()
+    W->>S: end_session()
+```
+
+---
+
+## Audio pipeline
+
+Gemini Live expects **16 bit PCM, 16 000 Hz, mono**. Game engines send other formats, so every chunk passes through a small pipeline first.
+
+```mermaid
+flowchart LR
+    IN["Binary chunk<br/>from client"] --> V{"Valid?<br/>not empty<br/>at most 32768 bytes"}
+    V -- no --> DROP1[Dropped, warning logged]
+    V -- yes --> SIL{"Silent?<br/>RMS below -40 dB"}
+    SIL -- yes --> DROP2[Skipped, saves quota]
+    SIL -- no --> N["Normalise<br/>int16 to float<br/>stereo to mono<br/>resample to 16 kHz<br/>back to int16"]
+    N --> CH["Chunk<br/>up to 32 KB each"]
+    CH --> G[Gemini Live]
+```
+
+| Setting | Value |
+|---|---|
+| Encoding | 16 bit PCM |
+| Sample rate | 16 000 Hz |
+| Channels | mono |
+| Max chunk | 32 768 bytes |
+| Silence threshold | -40 dB (RMS) |
+
+---
+
+## Session lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Connected: WebSocket accepted
+    Connected --> Initialised: init message OK
+    Connected --> Closed: first message is not init (error sent)
+    Initialised --> Streaming: Gemini connected, ready sent
+    Initialised --> Closed: Gemini connection failed
+    Streaming --> Streaming: audio in, audio out
+    Streaming --> Closed: end_session
+    Streaming --> Closed: client disconnects
+    Streaming --> Closed: error
+    Closed --> [*]: close Gemini, end session, drop socket
+```
+
+Cleanup always runs in a `finally` block, so a dropped game client cannot leak a Gemini connection. A background task also removes sessions idle longer than `SESSION_TIMEOUT_SECONDS` (default 1800).
+
+---
+
+## Deployment
+
+```mermaid
+flowchart LR
+    GC["Game clients"] -- "wss://" --> LB["Cloud Run<br/>(container)"]
+    subgraph Container["Docker image: python:3.11-slim"]
+        UV["uvicorn + FastAPI"]
+        LIB["libsndfile1 + ffmpeg"]
+    end
+    LB --- Container
+    Container -- "service account" --> VTX["Vertex AI"]
+    SA["Secret Manager / env vars<br/>(recommended)"] -.-> Container
+```
+
+State is held in process memory, so **one instance owns each session**. To run several instances, use sticky routing or move sessions to Redis (see roadmap).
+
+---
+
+## API reference
 
 ### WebSocket `/ws/{session_id}`
 
-**Handshake (first message from client):**
+Use `new` as the id to get a generated UUID.
 
-```json
-{
-  "type": "init",
-  "character": "Professor Quantum",
-  "game_context": {
-    "level": 3,
-    "topic": "photosynthesis",
-    "player_name": "Alex"
-  }
-}
-```
+| Direction | Message | When |
+|---|---|---|
+| Client to server | `{"type":"init","character":str,"game_context":{}}` | first message |
+| Server to client | `{"type":"ready","session_id":str}` | Gemini connected |
+| Client to server | binary audio | any time after ready |
+| Server to client | binary audio | Gemini reply |
+| Client to server | `{"type":"end_session"}` | close politely |
+| Server to client | `{"type":"session_ended"}` / `{"type":"error","message":str}` | |
 
-**Server confirms ready:**
-
-```json
-{
-  "type": "ready",
-  "session_id": "abc123"
-}
-```
-
-**Streaming (after handshake):**
-
-```
-Client → Server: raw audio bytes (player speech)
-Server → Client: raw audio bytes (character response)
-```
-
-**End session:**
-
-```json
-{"type": "end_session"}
-```
-
----
-
-### REST Endpoints
+### REST
 
 | Method | Path | Description |
-|--------|------|-------------|
-| GET | /health | Service health + active session count |
-| GET | /sessions/{id} | Session info and turn count |
-| DELETE | /sessions/{id} | End a session manually |
-| POST | /sessions/{id}/text | Send text (testing without audio) |
+|---|---|---|
+| GET | `/health` | status, model, active connections |
+| GET | `/sessions/{id}` | character, context, turn count, timestamps |
+| DELETE | `/sessions/{id}` | end a session |
+| POST | `/sessions/{id}/text` | logs a text turn (testing, see limitations) |
+
+Full client examples are in [`docs/integration_guide.md`](docs/integration_guide.md).
 
 ---
 
-## Audio Format
+## Design decisions
 
-| Setting | Value |
-|---------|-------|
-| Encoding | 16-bit PCM |
-| Sample rate | 16000 Hz |
-| Channels | Mono (1) |
-| Chunk size | 32768 bytes max |
-
-The AudioProcessor handles conversion from any common
-input format automatically. The game engine receives
-audio in the same format.
+| Decision | Why |
+|---|---|
+| **WebSocket, not REST** | One open connection avoids a new HTTP round trip per utterance. |
+| **Server side proxy to Gemini** | Google credentials stay on the server, never inside a game client. Python audio libraries are not available in game engines. |
+| **One `GeminiLiveClient` per session** | The conversation lives inside that Gemini live session, so each player is isolated. |
+| **Normalise audio on the server** | The game developer sends what the engine captures. The service converts it. |
+| **Silence gate before the model** | Quiet chunks are not sent, which saves quota. |
+| **Config from environment** | Model, voice, prompt, audio and timeouts change without code changes. |
+| **Cleanup in `finally` plus a TTL task** | Handles abrupt disconnects and abandoned sessions. |
 
 ---
 
-## Setup
-
-### Local Development
+## Quick start
 
 ```bash
-git clone https://github.com/Cemaster016/gemini-voice-engine.git
-cd gemini-voice-engine
-python -m venv .venv
-source .venv/bin/activate
+git clone https://github.com/Cemaster016/-Gemini-LiveAPI-Voice-Engine.git
+cd -Gemini-LiveAPI-Voice-Engine
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
-# Fill in your GCP project ID and credentials path
+cp .env.example .env        # set GOOGLE_CLOUD_PROJECT and credentials path
 uvicorn app.main:app --reload --port 8000
 ```
 
-### Docker
+Docker: `docker-compose up --build`, then connect to `ws://localhost:8000/ws/{session_id}`.
+
+GCP setup:
 
 ```bash
-docker-compose up --build
-```
-
-The service will be available at `ws://localhost:8000/ws/{session_id}`
-
-### GCP Prerequisites
-
-```bash
-# Enable required APIs
 gcloud services enable aiplatform.googleapis.com
-
-# Create service account
 gcloud iam service-accounts create gemini-voice-sa
-
-# Grant Vertex AI access
 gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
   --member="serviceAccount:gemini-voice-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com" \
   --role="roles/aiplatform.user"
-
-# Download credentials
-gcloud iam service-accounts keys create credentials/sa-key.json \
-  --iam-account=gemini-voice-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com
 ```
+
+Cloud Run: build with `gcloud builds submit`, deploy with `gcloud run deploy`, and **do not** use `--allow-unauthenticated` in production.
 
 ---
 
-## Project Structure
-
-```
-gemini-voice-engine/
-├── app/
-│   ├── main.py                # FastAPI + WebSocket endpoints
-│   ├── websocket_handler.py   # Session lifecycle management
-│   ├── gemini_client.py       # Gemini LiveAPI wrapper
-│   ├── audio_processor.py     # 16-bit PCM normalisation
-│   ├── session_manager.py     # In-memory conversation store
-│   └── config.py              # Environment configuration
-├── tests/
-│   ├── test_audio_processor.py
-│   ├── test_session_manager.py
-│   └── test_websocket_handler.py
-├── docs/
-│   ├── architecture.drawio    # System architecture diagram
-│   └── integration_guide.md   # Game engine integration guide
-├── Dockerfile
-└── docker-compose.yml
-```
-
----
-
-## Running Tests
+## Tests
 
 ```bash
 pytest tests/ -v
 ```
 
----
-
-## Production Deployment (Cloud Run)
-
-```bash
-# Build and push container
-gcloud builds submit --tag gcr.io/YOUR_PROJECT/gemini-voice-engine
-
-# Deploy to Cloud Run
-gcloud run deploy gemini-voice-engine \
-  --image gcr.io/YOUR_PROJECT/gemini-voice-engine \
-  --platform managed \
-  --region us-central1 \
-  --allow-unauthenticated \
-  --set-env-vars GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
-```
-
-Cloud Run handles scaling automatically. Each container
-instance handles multiple concurrent WebSocket sessions.
+38 tests across `AudioProcessor`, `SessionManager` and the WebSocket handler. At the last run, 37 pass and 1 fails (`test_audio_with_content_returns_false`, the silence detector on a random noise sample). It is listed below.
 
 ---
 
-## Key Learnings
+## Security
 
-1. **Audio normalisation must happen before Gemini.**
-   Any format mismatch causes silent failures — Gemini
-   receives bytes but produces no response. Always validate
-   format before sending.
-
-2. **Silence detection prevents wasted API calls.**
-   Sending silent audio chunks to Gemini burns quota
-   and introduces unnecessary latency. Skip silence.
-
-3. **Session isolation is non-negotiable.**
-   Without strict session_id scoping, conversation
-   history from one player leaks into another player's
-   context. Always scope memory by session.
-
-4. **WebSocket error handling must be defensive.**
-   Game engines disconnect unexpectedly. Network drops
-   happen mid-session. Every operation must handle
-   ConnectionClosed gracefully without crashing the server.
-
-5. **The API layer is the product.**
-   The Gemini model is a commodity. The audio pipeline,
-   session management, and clean WebSocket interface are
-   what make this usable for a game engine developer.
+- Credentials come from environment variables or a mounted file, never from the repo (`.env` is git ignored).
+- Sessions are isolated by `session_id`.
+- **Not yet production safe:** the WebSocket and REST routes have no authentication, and CORS allows all origins. Add token auth and restrict origins before exposing this publicly.
 
 ---
 
-## License
+## Known limitations and roadmap
 
-MIT License — see LICENSE file.
+Written honestly after a code review, so contributors know where to help.
+
+- [ ] **Source format is assumed.** The handler calls `normalise_for_gemini()` with its defaults (44.1 kHz stereo). A client already sending 16 kHz mono would be converted wrongly. Fix: let the client declare format in the `init` message.
+- [ ] **Turn based, not full duplex.** The loop sends audio, then waits for `turn_complete` before sending the reply. There is no barge in (interrupting the character) and the reply is returned as one block, not streamed chunk by chunk. Fix: run send and receive as two concurrent tasks and forward chunks as they arrive.
+- [ ] **Turn log is not used as model context.** `SessionManager` stores turns and exposes `get_conversation_context()`, but only for metadata. Memory across turns comes from the live Gemini session itself. Fix: seed or resume context from the stored turns after a reconnect.
+- [ ] **`POST /sessions/{id}/text` only logs the text.** It does not call `GeminiLiveClient.send_text()` yet.
+- [ ] **No latency measurements in the repo.** Add timing around each stage (receive, normalise, Gemini first byte, reply) and publish p50 and p95.
+- [ ] **Dependencies.** `requirements.txt` lists `google-generativeai` but the code imports `google-genai`, and `pydantic-settings` is missing. The Docker health check calls `curl`, which `python:3.11-slim` does not include.
+- [ ] **Single instance state.** Move sessions to Redis for horizontal scale.
+- [ ] **Auth, CORS, rate limits.**
+- [ ] **Fix the failing silence test** and add CI.
+- [ ] **Add a `LICENSE` file** (the README names MIT).
 
 ---
 
 ## Author
 
-**Olaolu Adeniyi**
-Senior AI / ML Engineer · Adversarial AI & Security Research
-
-- Portfolio: [adeniyi-olaolu-portfolio.onrender.com](https://adeniyi-olaolu-portfolio.onrender.com/)
-- GitHub: [github.com/Cemaster016](https://github.com/Cemaster016)
-- LinkedIn: [linkedin.com/in/adeniyi-olaolu-peter](https://linkedin.com/in/adeniyi-olaolu-peter)
+Olaolu Adeniyi, Senior AI / ML Engineer.
+[Portfolio](https://adeniyi-olaolu-portfolio.onrender.com/) · [GitHub](https://github.com/Cemaster016)
